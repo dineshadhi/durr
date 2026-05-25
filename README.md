@@ -119,6 +119,28 @@ Tears down a ticket. For each worktree:
 3. Removes the git worktree and deletes the branch
 4. Cleans up the ticket directory if all worktrees were removed
 
+### `durr mr [TICKET_ID]`
+
+Shows merge/pull request links and status for each repo in a ticket.
+Automatically detects whether each repo is hosted on **GitHub** or **GitLab**
+from the origin remote URL and uses the appropriate CLI (`gh` or `glab`).
+
+For each MR/PR found, displays:
+
+- Title
+- Status (`open`, `merged`, or `closed`)
+- URL (clickable in most terminals)
+- Reviewers (if assigned)
+- Unresolved threads / review status
+- CI pipeline status (`passed`, `failed`, `running`), and names of failed jobs/checks if any
+
+Use `durr mr all` to list MRs/PRs across every active ticket at once.
+
+Requires [`gh`](https://cli.github.com/) and/or
+[`glab`](https://gitlab.com/gitlab-org/cli) to be installed and authenticated,
+depending on where your repos are hosted. Auto-detects the ticket ID if you're
+inside a ticket worktree directory.
+
 ## Configuration
 
 Config file: `~/.config/durr/config.toml`

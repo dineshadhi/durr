@@ -55,6 +55,13 @@ enum Commands {
         /// Ticket ID (prompted interactively if omitted)
         ticket_id: Option<String>,
     },
+    /// Show merge request links and status for a ticket
+    Mr {
+        /// Ticket ID (prompted interactively if omitted)
+        ticket_id: Option<String>,
+    },
+    /// Pull latest changes for all repos
+    Sync,
     /// Create the default config file
     Init,
 }
@@ -1004,6 +1011,668 @@ fn handle_edit(cfg: &Config, ticket_id_arg: Option<String>) {
     println!("\n{}", style("Done!").green().bold());
 }
 
+enum Platform {
+    GitHub,
+    GitLab,
+    Unknown,
+}
+
+/// Detect whether a repo is hosted on GitHub or GitLab from its origin URL.
+fn detect_platform(repo_path: &Path) -> Platform {
+    if let Ok(url) = run_git(repo_path, &["remote", "get-url", "origin"]) {
+        let url_lower = url.to_lowercase();
+        if url_lower.contains("github.com") || url_lower.contains("github.") {
+            Platform::GitHub
+        } else if url_lower.contains("gitlab.com") || url_lower.contains("gitlab.") {
+            Platform::GitLab
+        } else {
+            Platform::Unknown
+        }
+    } else {
+        Platform::Unknown
+    }
+}
+
+fn run_cli(cmd: &str, repo_path: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(cmd)
+        .args(args)
+        .current_dir(repo_path)
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "{} CLI not found. Install it first.",
+                    cmd
+                )
+            } else {
+                format!("Failed to run {}: {}", cmd, e)
+            }
+        })?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+fn print_gitlab_mrs(repo_path: &Path, branch_name: &str) {
+    match run_cli(
+        "glab",
+        repo_path,
+        &[
+            "mr", "list",
+            "--source-branch", branch_name,
+            "--all",
+            "--output", "json",
+        ],
+    ) {
+        Ok(json_str) if json_str.is_empty() || json_str == "[]" => {
+            println!("  {} No merge request found", style("-").dim());
+        }
+        Ok(json_str) => {
+            match serde_json::from_str::<Vec<serde_json::Value>>(&json_str) {
+                Ok(mrs) if mrs.is_empty() => {
+                    println!("  {} No merge request found", style("-").dim());
+                }
+                Ok(mrs) => {
+                    for mr in &mrs {
+                        let title = mr["title"].as_str().unwrap_or("(no title)");
+                        let url = mr["web_url"].as_str().unwrap_or("(no url)");
+                        let state = mr["state"].as_str().unwrap_or("unknown");
+                        let iid = mr["iid"].as_u64();
+                        let project_id = mr["project_id"].as_u64();
+
+                        let state_display = match state {
+                            "opened" => style("open").green().to_string(),
+                            "merged" => style("merged").magenta().to_string(),
+                            "closed" => style("closed").red().to_string(),
+                            other => style(other).dim().to_string(),
+                        };
+
+                        println!("  {} {}", style("MR").bold(), title);
+                        println!("     Status: {}", state_display);
+                        println!("     {}", style(url).underlined());
+
+                        if let Some(reviewers) = mr["reviewers"].as_array() {
+                            if !reviewers.is_empty() {
+                                let names: Vec<&str> = reviewers
+                                    .iter()
+                                    .filter_map(|r| r["username"].as_str())
+                                    .collect();
+                                if !names.is_empty() {
+                                    println!("     Reviewers: {}", names.join(", "));
+                                }
+                            }
+                        }
+
+                        if let (Some(pid), Some(mr_iid)) = (project_id, iid) {
+                            // Unresolved threads
+                            let disc_path = format!(
+                                "projects/{}/merge_requests/{}/discussions",
+                                pid, mr_iid
+                            );
+                            match run_cli("glab", repo_path, &["api", &disc_path]) {
+                                Ok(disc_json) => {
+                                    if let Ok(discussions) =
+                                        serde_json::from_str::<Vec<serde_json::Value>>(&disc_json)
+                                    {
+                                        let unresolved_count = discussions
+                                            .iter()
+                                            .filter(|d| {
+                                                if let Some(notes) = d["notes"].as_array() {
+                                                    notes.iter().any(|n| {
+                                                        n["resolvable"].as_bool() == Some(true)
+                                                            && n["resolved"].as_bool()
+                                                                == Some(false)
+                                                    })
+                                                } else {
+                                                    false
+                                                }
+                                            })
+                                            .count();
+
+                                        if unresolved_count == 0 {
+                                            println!(
+                                                "     Threads: {}",
+                                                style("all resolved").green()
+                                            );
+                                        } else {
+                                            println!(
+                                                "     Threads: {}",
+                                                style(format!(
+                                                    "{} unresolved",
+                                                    unresolved_count
+                                                ))
+                                                .yellow()
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+
+                            // CI pipeline status -- fetch via single MR endpoint
+                            // since glab mr list does not include head_pipeline
+                            let mr_api_path = format!(
+                                "projects/{}/merge_requests/{}",
+                                pid, mr_iid
+                            );
+                            match run_cli("glab", repo_path, &["api", &mr_api_path]) {
+                                Ok(mr_detail_json) => {
+                                    if let Ok(mr_detail) =
+                                        serde_json::from_str::<serde_json::Value>(
+                                            &mr_detail_json,
+                                        )
+                                    {
+                                        if let Some(pipeline) =
+                                            mr_detail.get("head_pipeline")
+                                        {
+                                            if pipeline.is_null() {
+                                                println!(
+                                                    "     CI: {}",
+                                                    style("no pipeline").dim()
+                                                );
+                                            } else {
+                                                let pipeline_status = pipeline["status"]
+                                                    .as_str()
+                                                    .unwrap_or("unknown");
+                                                let pipeline_id = pipeline["id"].as_u64();
+
+                                                let ci_display = match pipeline_status {
+                                                    "success" => {
+                                                        style("passed").green().to_string()
+                                                    }
+                                                    "failed" => {
+                                                        style("failed").red().to_string()
+                                                    }
+                                                    "running" => {
+                                                        style("running").blue().to_string()
+                                                    }
+                                                    "pending" => {
+                                                        style("pending").yellow().to_string()
+                                                    }
+                                                    "canceled" | "cancelled" => {
+                                                        style("canceled").dim().to_string()
+                                                    }
+                                                    "skipped" => {
+                                                        style("skipped").dim().to_string()
+                                                    }
+                                                    other => style(other).dim().to_string(),
+                                                };
+
+                                                println!("     CI: {}", ci_display);
+
+                                                // If failed, fetch jobs to show which failed
+                                                if pipeline_status == "failed" {
+                                                    if let Some(pl_id) = pipeline_id {
+                                                        let jobs_path = format!(
+                                                            "projects/{}/pipelines/{}/jobs?per_page=100",
+                                                            pid, pl_id
+                                                        );
+                                                        match run_cli(
+                                                            "glab",
+                                                            repo_path,
+                                                            &["api", &jobs_path],
+                                                        ) {
+                                                            Ok(jobs_json) => {
+                                                                if let Ok(jobs) =
+                                                                    serde_json::from_str::<
+                                                                        Vec<serde_json::Value>,
+                                                                    >(
+                                                                        &jobs_json
+                                                                    )
+                                                                {
+                                                                    let failed_jobs: Vec<&str> =
+                                                                        jobs.iter()
+                                                                            .filter(|j| {
+                                                                                j["status"]
+                                                                                    .as_str()
+                                                                                    == Some(
+                                                                                        "failed",
+                                                                                    )
+                                                                            })
+                                                                            .filter_map(|j| {
+                                                                                j["name"].as_str()
+                                                                            })
+                                                                            .collect();
+
+                                                                    if !failed_jobs.is_empty() {
+                                                                        println!(
+                                                                            "     Failed jobs ({}): {}",
+                                                                            style(
+                                                                                failed_jobs.len()
+                                                                            )
+                                                                            .red(),
+                                                                            failed_jobs.join(", ")
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(_) => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  {} Failed to parse glab output: {}",
+                        style("x").red(),
+                        e
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("  {} {}", style("x").red(), e);
+        }
+    }
+}
+
+fn print_github_prs(repo_path: &Path, branch_name: &str) {
+    match run_cli(
+        "gh",
+        repo_path,
+        &[
+            "pr", "list",
+            "--head", branch_name,
+            "--state", "all",
+            "--json", "title,url,state,number,reviewRequests,reviews,reviewDecision,statusCheckRollup",
+        ],
+    ) {
+        Ok(json_str) if json_str.is_empty() || json_str == "[]" => {
+            println!("  {} No pull request found", style("-").dim());
+        }
+        Ok(json_str) => {
+            match serde_json::from_str::<Vec<serde_json::Value>>(&json_str) {
+                Ok(prs) if prs.is_empty() => {
+                    println!("  {} No pull request found", style("-").dim());
+                }
+                Ok(prs) => {
+                    for pr in &prs {
+                        let title = pr["title"].as_str().unwrap_or("(no title)");
+                        let url = pr["url"].as_str().unwrap_or("(no url)");
+                        let state = pr["state"].as_str().unwrap_or("unknown");
+                        let number = pr["number"].as_u64().unwrap_or(0);
+
+                        let state_display = match state {
+                            "OPEN" => style("open").green().to_string(),
+                            "MERGED" => style("merged").magenta().to_string(),
+                            "CLOSED" => style("closed").red().to_string(),
+                            other => style(other).dim().to_string(),
+                        };
+
+                        println!("  {} #{} {}", style("PR").bold(), number, title);
+                        println!("     Status: {}", state_display);
+                        println!("     {}", style(url).underlined());
+
+                        // Reviewers from reviewRequests
+                        if let Some(requests) = pr["reviewRequests"].as_array() {
+                            if !requests.is_empty() {
+                                let names: Vec<&str> = requests
+                                    .iter()
+                                    .filter_map(|r| r["login"].as_str())
+                                    .collect();
+                                if !names.is_empty() {
+                                    println!("     Reviewers: {}", names.join(", "));
+                                }
+                            }
+                        }
+
+                        // Review decision (GitHub's overall review status)
+                        if let Some(decision) = pr["reviewDecision"].as_str() {
+                            let decision_display = match decision {
+                                "APPROVED" => style("approved").green().to_string(),
+                                "CHANGES_REQUESTED" => {
+                                    style("changes requested").yellow().to_string()
+                                }
+                                "REVIEW_REQUIRED" => {
+                                    style("review required").yellow().to_string()
+                                }
+                                other => style(other).dim().to_string(),
+                            };
+                            println!("     Review: {}", decision_display);
+                        }
+
+                        // Fetch unresolved review threads via gh api (REST)
+                        let api_path = format!(
+                            "repos/{{owner}}/{{repo}}/pulls/{}/reviews",
+                            number
+                        );
+                        match run_cli("gh", repo_path, &["api", &api_path]) {
+                            Ok(reviews_json) => {
+                                if let Ok(reviews) =
+                                    serde_json::from_str::<Vec<serde_json::Value>>(&reviews_json)
+                                {
+                                    let pending = reviews
+                                        .iter()
+                                        .filter(|r| {
+                                            r["state"].as_str() == Some("CHANGES_REQUESTED")
+                                        })
+                                        .count();
+
+                                    if pending > 0 {
+                                        println!(
+                                            "     Threads: {}",
+                                            style(format!(
+                                                "{} review(s) requesting changes",
+                                                pending
+                                            ))
+                                            .yellow()
+                                        );
+                                    } else {
+                                        println!(
+                                            "     Threads: {}",
+                                            style("all resolved").green()
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+
+                        // CI / status checks
+                        if let Some(checks) = pr["statusCheckRollup"].as_array() {
+                            if checks.is_empty() {
+                                println!("     CI: {}", style("no checks").dim());
+                            } else {
+                                let failed: Vec<&serde_json::Value> = checks
+                                    .iter()
+                                    .filter(|c| {
+                                        // Check runs use "conclusion", status checks use "state"
+                                        c["conclusion"].as_str() == Some("FAILURE")
+                                            || c["conclusion"].as_str() == Some("failure")
+                                            || c["state"].as_str() == Some("FAILURE")
+                                            || c["state"].as_str() == Some("failure")
+                                    })
+                                    .collect();
+
+                                let pending: Vec<&serde_json::Value> = checks
+                                    .iter()
+                                    .filter(|c| {
+                                        c["status"].as_str() == Some("IN_PROGRESS")
+                                            || c["status"].as_str() == Some("QUEUED")
+                                            || c["status"].as_str() == Some("PENDING")
+                                            || c["state"].as_str() == Some("PENDING")
+                                    })
+                                    .collect();
+
+                                if !failed.is_empty() {
+                                    println!(
+                                        "     CI: {}",
+                                        style(format!(
+                                            "failed ({}/{} checks passed)",
+                                            checks.len() - failed.len(),
+                                            checks.len()
+                                        ))
+                                        .red()
+                                    );
+
+                                    let failed_names: Vec<&str> = failed
+                                        .iter()
+                                        .filter_map(|c| {
+                                            c["name"].as_str().or(c["context"].as_str())
+                                        })
+                                        .collect();
+
+                                    if !failed_names.is_empty() {
+                                        println!(
+                                            "     Failed checks ({}): {}",
+                                            style(failed_names.len()).red(),
+                                            failed_names.join(", ")
+                                        );
+                                    }
+                                } else if !pending.is_empty() {
+                                    println!(
+                                        "     CI: {}",
+                                        style(format!(
+                                            "running ({} pending)",
+                                            pending.len()
+                                        ))
+                                        .blue()
+                                    );
+                                } else {
+                                    println!("     CI: {}", style("passed").green());
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  {} Failed to parse gh output: {}",
+                        style("x").red(),
+                        e
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("  {} {}", style("x").red(), e);
+        }
+    }
+}
+
+/// Print MR/PR info for a single repo worktree.
+fn print_mr_for_repo(cfg: &Config, worktree_path: &Path, repo_name: &str, branch_name: &str) {
+    let repo_path = cfg.repos_dir.join(repo_name);
+
+    let effective_path = if repo_path.is_dir() {
+        repo_path.clone()
+    } else {
+        worktree_path.to_path_buf()
+    };
+
+    match detect_platform(&effective_path) {
+        Platform::GitLab => print_gitlab_mrs(&effective_path, branch_name),
+        Platform::GitHub => print_github_prs(&effective_path, branch_name),
+        Platform::Unknown => {
+            eprintln!(
+                "  {} Could not detect platform from remote URL",
+                style("!").yellow()
+            );
+        }
+    }
+}
+
+/// Print MRs for all repos in a single ticket.
+fn print_mrs_for_ticket(cfg: &Config, ticket_id: &str) {
+    let ticket_dir = cfg.trees_dir.join(ticket_id);
+    let branch_name = format!("{}/{}", cfg.branch_prefix, ticket_id);
+
+    let mut entries: Vec<_> = match fs::read_dir(&ticket_dir) {
+        Ok(e) => e.flatten().filter(|e| e.path().is_dir()).collect(),
+        Err(e) => {
+            eprintln!(
+                "{}",
+                style(format!("Failed to read {}: {}", ticket_dir.display(), e)).red()
+            );
+            return;
+        }
+    };
+
+    if entries.is_empty() {
+        println!(
+            "  {}",
+            style("No worktrees found for this ticket.").yellow()
+        );
+        return;
+    }
+
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in &entries {
+        let worktree_path = entry.path();
+        let repo_name = entry.file_name().to_string_lossy().to_string();
+
+        println!(
+            "\n{}",
+            style(format!("  --- {} ---", repo_name)).bold().cyan()
+        );
+
+        print_mr_for_repo(cfg, &worktree_path, &repo_name, &branch_name);
+    }
+}
+
+fn handle_mr(cfg: &Config, ticket_id_arg: Option<String>) {
+    // Check for "all" keyword
+    if let Some(ref id) = ticket_id_arg {
+        if id.trim().eq_ignore_ascii_case("all") {
+            let trees_dir = &cfg.trees_dir;
+
+            if !trees_dir.is_dir() {
+                eprintln!(
+                    "{}",
+                    style(format!(
+                        "Trees directory does not exist: {}",
+                        trees_dir.display()
+                    ))
+                    .red()
+                );
+                std::process::exit(1);
+            }
+
+            let mut tickets: Vec<_> = match fs::read_dir(trees_dir) {
+                Ok(e) => e.flatten().filter(|e| e.path().is_dir()).collect(),
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        style(format!("Failed to read {}: {}", trees_dir.display(), e)).red()
+                    );
+                    std::process::exit(1);
+                }
+            };
+
+            if tickets.is_empty() {
+                println!("{}", style("No active tickets.").yellow());
+                return;
+            }
+
+            tickets.sort_by_key(|e| e.file_name());
+
+            for ticket_entry in &tickets {
+                let tid = ticket_entry.file_name().to_string_lossy().to_string();
+                println!(
+                    "\n{}",
+                    style(format!("=== {} ===", tid)).bold().yellow()
+                );
+                print_mrs_for_ticket(cfg, &tid);
+            }
+
+            return;
+        }
+    }
+
+    // Single ticket mode
+    let ticket_id = match ticket_id_arg {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => match detect_ticket_from_cwd(cfg) {
+            Some(id) => {
+                println!("Detected ticket: {}\n", style(&id).cyan());
+                id
+            }
+            None => {
+                let theme = make_theme();
+                let id: String = Input::with_theme(&theme)
+                    .with_prompt("Ticket ID")
+                    .interact_text()
+                    .expect("Failed to read ticket ID");
+                let id = id.trim().to_string();
+                if id.is_empty() {
+                    eprintln!("{}", style("Ticket ID cannot be empty.").red());
+                    std::process::exit(1);
+                }
+                id
+            }
+        },
+    };
+
+    let ticket_dir = cfg.trees_dir.join(&ticket_id);
+
+    if !ticket_dir.is_dir() {
+        eprintln!(
+            "{}",
+            style(format!(
+                "No worktree directory found for ticket '{}' at {}",
+                ticket_id,
+                ticket_dir.display()
+            ))
+            .red()
+        );
+        std::process::exit(1);
+    }
+
+    print_mrs_for_ticket(cfg, &ticket_id);
+}
+
+fn handle_sync(cfg: &Config) {
+    let repos = discover_repos(&cfg.repos_dir);
+
+    if repos.is_empty() {
+        eprintln!(
+            "{}",
+            style(format!(
+                "No git repositories found in {}",
+                cfg.repos_dir.display()
+            ))
+            .red()
+        );
+        std::process::exit(1);
+    }
+
+    println!(
+        "Syncing {} repo(s) in {}\n",
+        repos.len(),
+        cfg.repos_dir.display()
+    );
+
+    let mut failed = 0;
+
+    for repo_name in &repos {
+        let repo_path = cfg.repos_dir.join(repo_name);
+
+        print!("  {} ... ", style(repo_name).bold());
+
+        match run_git(&repo_path, &["pull"]) {
+            Ok(output) => {
+                if output.contains("Already up to date") || output.contains("Already up-to-date") {
+                    println!("{}", style("up to date").dim());
+                } else {
+                    println!("{}", style("pulled").green());
+                }
+            }
+            Err(e) => {
+                println!("{}", style("failed").red());
+                eprintln!("    {}", style(e).red());
+                failed += 1;
+            }
+        }
+    }
+
+    println!();
+    if failed > 0 {
+        println!(
+            "{}",
+            style(format!(
+                "{}/{} repo(s) failed to sync.",
+                failed,
+                repos.len()
+            ))
+            .yellow()
+        );
+    } else {
+        println!("{}", style("All repos synced.").green().bold());
+    }
+}
+
 fn handle_init() {
     let path = Config::path();
 
@@ -1053,6 +1722,8 @@ fn main() {
         Commands::Edit { ticket_id } => handle_edit(&cfg, ticket_id),
         Commands::List => handle_list(&cfg),
         Commands::Status { ticket_id } => handle_status(&cfg, ticket_id),
+        Commands::Mr { ticket_id } => handle_mr(&cfg, ticket_id),
+        Commands::Sync => handle_sync(&cfg),
         Commands::Init => unreachable!(),
     }
 }
