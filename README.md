@@ -157,6 +157,9 @@ branch_prefix = "username"
 
 # Files to copy into the ticket directory on `durr new`
 copy_files = ["/home/user/templates/AGENDA.md"]
+
+# Repository names to ignore (excluded from all commands)
+ignored_repos = ["scratch", "archived-project"]
 ```
 
 ### `copy_files`
@@ -182,6 +185,7 @@ All fields are optional. Defaults:
 | `trees_dir` | `~/trees` |
 | `branch_prefix` | your OS username, or `user` as fallback |
 | `copy_files` | `[]` |
+| `ignored_repos` | `[]` |
 
 ## Dependencies
 

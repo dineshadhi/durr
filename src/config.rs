@@ -36,6 +36,40 @@ pub struct Config {
     /// Files to copy into the ticket directory on `durr new`
     #[serde(default)]
     pub copy_files: Vec<PathBuf>,
+
+    /// Repository names to ignore (excluded from all commands)
+    #[serde(default)]
+    pub ignored_repos: Vec<String>,
+
+    /// Remote VM target for rsync in "ssh user@host:/remote/path" format
+    /// Example: "ssh dineshadhi@192.168.0.176:/home/dineshadhi/repos/work"
+    #[serde(default)]
+    pub vm: Option<String>,
+}
+
+/// Parsed VM config.
+pub struct VmTarget {
+    /// user@host portion
+    pub user_host: String,
+    /// Remote directory path
+    pub dir: String,
+}
+
+impl VmTarget {
+    /// Parse a "ssh user@host:/path" string.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let rest = s.strip_prefix("ssh ")?.trim();
+        // rest is "user@host:/path"
+        let (user_host, dir) = rest.split_once(':')?;
+        if user_host.is_empty() || dir.is_empty() {
+            return None;
+        }
+        Some(Self {
+            user_host: user_host.to_string(),
+            dir: dir.to_string(),
+        })
+    }
 }
 
 impl Default for Config {
@@ -45,6 +79,8 @@ impl Default for Config {
             trees_dir: default_trees_dir(),
             branch_prefix: default_branch_prefix(),
             copy_files: Vec::new(),
+            ignored_repos: Vec::new(),
+            vm: None,
         }
     }
 }
@@ -130,6 +166,14 @@ branch_prefix = "{}"
 # Files to copy into the ticket directory on `durr new`
 # Example: copy_files = ["/path/to/AGENDA.md", "/path/to/NOTES.md"]
 copy_files = []
+
+# Repository names to ignore (excluded from all commands)
+# Example: ignored_repos = ["scratch", "archived-project"]
+ignored_repos = []
+
+# Remote VM target for rsync (format: "ssh user@host:/remote/path")
+# Example: vm = "ssh user@192.168.0.100:/home/user/repos"
+# vm = ""
 "#,
             default.repos_dir.display(),
             default.trees_dir.display(),

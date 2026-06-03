@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use console::style;
 use dialoguer::{Confirm, Input, MultiSelect, theme::ColorfulTheme};
 
-use config::Config;
+use config::{Config, VmTarget};
 
 fn make_theme() -> ColorfulTheme {
     ColorfulTheme {
@@ -60,13 +60,18 @@ enum Commands {
         /// Ticket ID (prompted interactively if omitted)
         ticket_id: Option<String>,
     },
-    /// Pull latest changes for all repos
-    Sync,
+    /// Pull latest changes for all repos (or a specific one)
+    Sync {
+        /// Repository name (syncs all if omitted)
+        repo: Option<String>,
+    },
+    /// Rsync worktrees to remote VM (must be inside a ticket directory)
+    Vm,
     /// Create the default config file
     Init,
 }
 
-fn discover_repos(base: &Path) -> Vec<String> {
+fn discover_repos(base: &Path, ignored: &[String]) -> Vec<String> {
     let mut repos = Vec::new();
     let entries = match fs::read_dir(base) {
         Ok(e) => e,
@@ -80,7 +85,9 @@ fn discover_repos(base: &Path) -> Vec<String> {
         let path = entry.path();
         if path.is_dir() && path.join(".git").exists() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                repos.push(name.to_string());
+                if !ignored.contains(&name.to_string()) {
+                    repos.push(name.to_string());
+                }
             }
         }
     }
@@ -145,7 +152,7 @@ fn handle_new(cfg: &Config, ticket_id_arg: Option<String>) {
     let branch_name = format!("{}/{}", cfg.branch_prefix, ticket_id);
 
     // Discover repos and ask which to use
-    let repos = discover_repos(&cfg.repos_dir);
+    let repos = discover_repos(&cfg.repos_dir, &cfg.ignored_repos);
 
     if repos.is_empty() {
         eprintln!(
@@ -781,7 +788,7 @@ fn handle_edit(cfg: &Config, ticket_id_arg: Option<String>) {
     }
 
     // Discover all available repos
-    let all_repos = discover_repos(&cfg.repos_dir);
+    let all_repos = discover_repos(&cfg.repos_dir, &cfg.ignored_repos);
     if all_repos.is_empty() {
         eprintln!(
             "{}",
@@ -1613,8 +1620,24 @@ fn handle_mr(cfg: &Config, ticket_id_arg: Option<String>) {
     print_mrs_for_ticket(cfg, &ticket_id);
 }
 
-fn handle_sync(cfg: &Config) {
-    let repos = discover_repos(&cfg.repos_dir);
+fn handle_sync(cfg: &Config, repo_arg: Option<String>) {
+    let is_single = repo_arg.is_some();
+    let repos = match repo_arg {
+        Some(name) => {
+            let name = name.trim().to_string();
+            let repo_path = cfg.repos_dir.join(&name);
+            if !repo_path.is_dir() || !repo_path.join(".git").exists() {
+                eprintln!(
+                    "{}",
+                    style(format!("Repository '{}' not found in {}", name, cfg.repos_dir.display()))
+                        .red()
+                );
+                std::process::exit(1);
+            }
+            vec![name]
+        }
+        None => discover_repos(&cfg.repos_dir, &cfg.ignored_repos),
+    };
 
     if repos.is_empty() {
         eprintln!(
@@ -1626,6 +1649,23 @@ fn handle_sync(cfg: &Config) {
             .red()
         );
         std::process::exit(1);
+    }
+
+    // Report ignored repos when syncing all
+    if !is_single && !cfg.ignored_repos.is_empty() {
+        // Only list ignored repos that actually exist in the directory
+        let ignored_present: Vec<&String> = cfg
+            .ignored_repos
+            .iter()
+            .filter(|name| cfg.repos_dir.join(name).is_dir())
+            .collect();
+
+        if !ignored_present.is_empty() {
+            println!(
+                "Ignoring: {}\n",
+                style(ignored_present.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")).dim()
+            );
+        }
     }
 
     println!(
@@ -1670,6 +1710,150 @@ fn handle_sync(cfg: &Config) {
         );
     } else {
         println!("{}", style("All repos synced.").green().bold());
+    }
+}
+
+fn handle_vm(cfg: &Config) {
+    // Parse VM config
+    let vm_str = match &cfg.vm {
+        Some(s) if !s.trim().is_empty() => s.clone(),
+        _ => {
+            eprintln!(
+                "{}",
+                style("No VM configured. Set 'vm' in ~/.config/durr/config.toml").red()
+            );
+            eprintln!(
+                "{}",
+                style("Example: vm = \"ssh user@host:/remote/path\"").dim()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let vm = match VmTarget::parse(&vm_str) {
+        Some(v) => v,
+        None => {
+            eprintln!(
+                "{}",
+                style(format!(
+                    "Invalid vm config: \"{}\"\nExpected format: \"ssh user@host:/remote/path\"",
+                    vm_str
+                ))
+                .red()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // Must be inside a ticket worktree
+    let ticket_id = match detect_ticket_from_cwd(cfg) {
+        Some(id) => id,
+        None => {
+            eprintln!(
+                "{}",
+                style("Not inside a ticket directory. Run this from within a ticket's worktree.").red()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let ticket_dir = cfg.trees_dir.join(&ticket_id);
+
+    // Collect worktree directories
+    let mut entries: Vec<_> = match fs::read_dir(&ticket_dir) {
+        Ok(e) => e.flatten().filter(|e| e.path().is_dir()).collect(),
+        Err(e) => {
+            eprintln!(
+                "{}",
+                style(format!("Failed to read {}: {}", ticket_dir.display(), e)).red()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    if entries.is_empty() {
+        println!(
+            "{}",
+            style("No worktrees found for this ticket.").yellow()
+        );
+        return;
+    }
+
+    entries.sort_by_key(|e| e.file_name());
+
+    println!(
+        "Ticket: {}\nSyncing {} repo(s) to {}:{}\n",
+        style(&ticket_id).cyan(),
+        entries.len(),
+        style(&vm.user_host).bold(),
+        style(&vm.dir).bold()
+    );
+
+    let mut failed = 0;
+
+    for entry in &entries {
+        let worktree_path = entry.path();
+        let repo_name = entry.file_name().to_string_lossy().to_string();
+
+        let remote_dest = format!(
+            "{}:{}/{}/",
+            vm.user_host,
+            vm.dir.trim_end_matches('/'),
+            repo_name
+        );
+
+        print!("  {} ... ", style(&repo_name).bold());
+
+        let local_src = format!("{}/", worktree_path.display());
+
+        let output = Command::new("rsync")
+            .args([
+                "-az",
+                "--delete",
+                "--exclude", ".git",
+                &local_src,
+                &remote_dest,
+            ])
+            .output();
+
+        match output {
+            Ok(result) if result.status.success() => {
+                println!("{}", style("synced").green());
+            }
+            Ok(result) => {
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                println!("{}", style("failed").red());
+                eprintln!("    {}", style(stderr.trim()).red());
+                failed += 1;
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "\n{}",
+                        style("rsync not found. Please install rsync.").red()
+                    );
+                    std::process::exit(1);
+                }
+                println!("{}", style("failed").red());
+                eprintln!("    {}", style(e).red());
+                failed += 1;
+            }
+        }
+    }
+
+    println!();
+    if failed > 0 {
+        println!(
+            "{}",
+            style(format!(
+                "{}/{} repo(s) failed to sync to VM.",
+                failed,
+                entries.len()
+            ))
+            .yellow()
+        );
+    } else {
+        println!("{}", style("All repos synced to VM.").green().bold());
     }
 }
 
@@ -1723,7 +1907,8 @@ fn main() {
         Commands::List => handle_list(&cfg),
         Commands::Status { ticket_id } => handle_status(&cfg, ticket_id),
         Commands::Mr { ticket_id } => handle_mr(&cfg, ticket_id),
-        Commands::Sync => handle_sync(&cfg),
+        Commands::Sync { repo } => handle_sync(&cfg, repo),
+        Commands::Vm => handle_vm(&cfg),
         Commands::Init => unreachable!(),
     }
 }
