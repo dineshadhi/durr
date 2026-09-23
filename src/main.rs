@@ -2,12 +2,12 @@ mod config;
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
 use console::style;
-use dialoguer::{Confirm, Input, MultiSelect, theme::ColorfulTheme};
+use dialoguer::{Confirm, Input, MultiSelect, Select, theme::ColorfulTheme};
 
 use config::{Config, VmTarget};
 
@@ -60,6 +60,8 @@ enum Commands {
         /// Ticket ID (prompted interactively if omitted)
         ticket_id: Option<String>,
     },
+    /// Push the current ticket worktree branch to origin
+    Push,
     /// Pull latest changes for all repos (or a specific one)
     Sync {
         /// Repository name (syncs all if omitted)
@@ -110,6 +112,120 @@ fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn select_layout(cfg: &Config, theme: &ColorfulTheme) -> Option<(String, PathBuf)> {
+    let layouts: Vec<_> = cfg.layouts.iter().collect();
+
+    match layouts.len() {
+        0 => {
+            println!(
+                "{}",
+                style("No Zellij layouts configured; skipping layout setup.").yellow()
+            );
+            None
+        }
+        1 => {
+            let (name, path) = layouts[0];
+            println!("Using Zellij layout: {}", style(name).cyan());
+            Some((name.clone(), path.clone()))
+        }
+        _ => {
+            let names: Vec<_> = layouts.iter().map(|(name, _)| name.as_str()).collect();
+            let selection = Select::with_theme(theme)
+                .with_prompt("Select Zellij layout")
+                .items(&names)
+                .default(0)
+                .interact()
+                .expect("Failed to select Zellij layout");
+            let (name, path) = layouts[selection];
+            Some((name.clone(), path.clone()))
+        }
+    }
+}
+
+fn apply_layout(layout_path: &Path, ticket_dir: &Path, tab_name: &str) -> Result<(), String> {
+    if env::var_os("ZELLIJ").is_none() {
+        return Err("not running inside Zellij".to_string());
+    }
+
+    if !layout_path.is_file() {
+        return Err(format!("layout not found at {}", layout_path.display()));
+    }
+
+    let mut layout = fs::read_to_string(&layout_path)
+        .map_err(|e| format!("failed to read {}: {}", layout_path.display(), e))?;
+    let layout_body = layout
+        .find('{')
+        .ok_or_else(|| format!("invalid layout at {}", layout_path.display()))?;
+    let cwd = serde_json::to_string(ticket_dir.to_string_lossy().as_ref())
+        .map_err(|e| format!("failed to encode ticket directory: {}", e))?;
+    layout.insert_str(layout_body + 1, &format!("\n    cwd {}", cwd));
+
+    let applied_layout = env::temp_dir().join(format!(
+        "durr-layout-{}.kdl",
+        std::process::id()
+    ));
+    fs::write(&applied_layout, layout)
+        .map_err(|e| format!("failed to write temporary Zellij layout: {}", e))?;
+
+    let rename_status = Command::new("zellij")
+        .args(["action", "rename-tab", tab_name])
+        .current_dir(ticket_dir)
+        .status()
+        .map_err(|e| format!("failed to rename Zellij tab: {}", e))?;
+
+    if !rename_status.success() {
+        return Err(format!("renaming the Zellij tab exited with {}", rename_status));
+    }
+
+    let status = Command::new("zellij")
+        .args(["action", "override-layout", "--apply-only-to-active-tab"])
+        .arg(&applied_layout)
+        .current_dir(ticket_dir)
+        .status()
+        .map_err(|e| format!("failed to run Zellij: {}", e));
+    let _ = fs::remove_file(applied_layout);
+    let status = status?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Zellij exited with {}", status))
+    }
+}
+
+/// Point the local branch at origin using the same branch name, without pushing.
+fn configure_origin_branch(worktree_path: &Path, branch_name: &str) {
+    let remote_key = format!("branch.{}.remote", branch_name);
+    let merge_key = format!("branch.{}.merge", branch_name);
+    let merge_ref = format!("refs/heads/{}", branch_name);
+
+    if let Err(e) = run_git(worktree_path, &["config", &remote_key, "origin"]) {
+        eprintln!(
+            "  {} Failed to set origin remote: {}",
+            style("x").red(),
+            e
+        );
+        return;
+    }
+
+    match run_git(worktree_path, &["config", &merge_key, &merge_ref]) {
+        Ok(_) => {
+            println!(
+                "  {} Tracking origin/{}",
+                style("✓").green(),
+                branch_name
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "  {} Failed to set origin branch: {}",
+                style("x").red(),
+                e
+            );
+        }
+    }
+}
+
 /// Prompt for a ticket ID if not provided as an argument.
 fn resolve_ticket_id(ticket_id_arg: Option<String>, theme: &ColorfulTheme) -> String {
     match ticket_id_arg {
@@ -146,10 +262,53 @@ fn detect_ticket_from_cwd(cfg: &Config) -> Option<String> {
     }
 }
 
+fn detect_worktree_from_cwd(cfg: &Config) -> Option<(String, String, std::path::PathBuf)> {
+    let cwd = env::current_dir().ok()?.canonicalize().ok()?;
+    let trees_dir = cfg.trees_dir.canonicalize().ok()?;
+    let relative = cwd.strip_prefix(&trees_dir).ok()?;
+    let mut components = relative.components();
+    let ticket_id = components.next()?.as_os_str().to_str()?.to_string();
+    let repo_name = components.next()?.as_os_str().to_str()?.to_string();
+    let worktree_path = trees_dir.join(&ticket_id).join(&repo_name);
+
+    if worktree_path.join(".git").exists() {
+        Some((ticket_id, repo_name, worktree_path))
+    } else {
+        None
+    }
+}
+
 fn handle_new(cfg: &Config, ticket_id_arg: Option<String>) {
     let theme = make_theme();
     let ticket_id = resolve_ticket_id(ticket_id_arg, &theme);
+    let short_description: String = Input::with_theme(&theme)
+        .with_prompt("Short description")
+        .interact_text()
+        .expect("Failed to read short description");
+    let short_description = short_description.trim().to_string();
+    if short_description.is_empty() {
+        eprintln!("{}", style("Short description cannot be empty.").red());
+        std::process::exit(1);
+    }
+
+    let selected_layout = select_layout(cfg, &theme);
+    if let Some((name, path)) = &selected_layout {
+        if !path.is_file() {
+            eprintln!(
+                "{}",
+                style(format!(
+                    "Zellij layout '{}' was not found at {}",
+                    name,
+                    path.display()
+                ))
+                .red()
+            );
+            std::process::exit(1);
+        }
+    }
+
     let branch_name = format!("{}/{}", cfg.branch_prefix, ticket_id);
+    let tab_name = format!("{}: {}", ticket_id, short_description);
 
     // Discover repos and ask which to use
     let repos = discover_repos(&cfg.repos_dir, &cfg.ignored_repos);
@@ -296,6 +455,7 @@ fn handle_new(cfg: &Config, ticket_id_arg: Option<String>) {
                     style("✓").green(),
                     worktree_path.display()
                 );
+                configure_origin_branch(&worktree_path, &branch_name);
             }
             Err(e) => {
                 if e.contains("already exists") {
@@ -319,6 +479,7 @@ fn handle_new(cfg: &Config, ticket_id_arg: Option<String>) {
                                 style("✓").green(),
                                 worktree_path.display()
                             );
+                            configure_origin_branch(&worktree_path, &branch_name);
                         }
                         Err(e2) => {
                             eprintln!("  {} Worktree failed: {}", style("x").red(), e2);
@@ -332,6 +493,15 @@ fn handle_new(cfg: &Config, ticket_id_arg: Option<String>) {
     }
 
     println!("\n{}", style("Done!").green().bold());
+
+    if let Some((layout_name, layout_path)) = selected_layout {
+        if let Err(e) = apply_layout(&layout_path, &ticket_dir, &tab_name) {
+            eprintln!(
+                "{}",
+                style(format!("Could not apply '{}' layout: {}", layout_name, e)).yellow()
+            );
+        }
+    }
 }
 
 fn handle_dir(cfg: &Config, ticket_id: String) {
@@ -882,6 +1052,7 @@ fn handle_edit(cfg: &Config, ticket_id_arg: Option<String>) {
                     style("✓").green(),
                     worktree_path.display()
                 );
+                configure_origin_branch(&worktree_path, &branch_name);
             }
             Err(e) => {
                 if e.contains("already exists") {
@@ -905,6 +1076,7 @@ fn handle_edit(cfg: &Config, ticket_id_arg: Option<String>) {
                                 style("✓").green(),
                                 worktree_path.display()
                             );
+                            configure_origin_branch(&worktree_path, &branch_name);
                         }
                         Err(e2) => {
                             eprintln!("  {} Worktree failed: {}", style("x").red(), e2);
@@ -1620,6 +1792,138 @@ fn handle_mr(cfg: &Config, ticket_id_arg: Option<String>) {
     print_mrs_for_ticket(cfg, &ticket_id);
 }
 
+fn remote_base_branch(worktree_path: &Path) -> Option<String> {
+    if let Ok(branch) = run_git(
+        worktree_path,
+        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+    ) && (branch == "origin/main" || branch == "origin/master")
+    {
+        return Some(branch);
+    }
+
+    ["origin/main", "origin/master"]
+        .into_iter()
+        .find(|branch| {
+            run_git(
+                worktree_path,
+                &["rev-parse", "--verify", "--quiet", branch],
+            )
+            .is_ok()
+        })
+        .map(str::to_string)
+}
+
+fn commits_missing_from_base(worktree_path: &Path) -> Option<(String, usize)> {
+    if let Err(e) = run_git(worktree_path, &["fetch", "origin"]) {
+        eprintln!(
+            "  {} Could not refresh origin before checking for a rebase: {}",
+            style("!").yellow(),
+            e
+        );
+        return None;
+    }
+
+    let base_branch = match remote_base_branch(worktree_path) {
+        Some(branch) => branch,
+        None => {
+            eprintln!(
+                "  {} Could not find origin/main or origin/master; skipping rebase check",
+                style("!").yellow()
+            );
+            return None;
+        }
+    };
+
+    match run_git(
+        worktree_path,
+        &["rev-list", "--count", &format!("HEAD..{}", base_branch)],
+    ) {
+        Ok(count) => count
+            .parse::<usize>()
+            .ok()
+            .filter(|count| *count > 0)
+            .map(|count| (base_branch, count)),
+        Err(e) => {
+            eprintln!(
+                "  {} Could not check whether a rebase is needed: {}",
+                style("!").yellow(),
+                e
+            );
+            None
+        }
+    }
+}
+
+fn handle_push(cfg: &Config) {
+    let theme = make_theme();
+    let (ticket_id, repo_name, worktree_path) = match detect_worktree_from_cwd(cfg) {
+        Some(worktree) => worktree,
+        None => {
+            eprintln!(
+                "{}",
+                style("Run `durr push` from inside a repository worktree in a ticket directory.")
+                    .red()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "Ticket: {}\nRepository: {}\n",
+        style(ticket_id).cyan(),
+        style(repo_name).bold()
+    );
+
+    let branch = match run_git(&worktree_path, &["branch", "--show-current"]) {
+        Ok(branch) if !branch.is_empty() => branch,
+        Ok(_) => {
+            eprintln!("{}", style("Detached HEAD; cannot push.").red());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("{}", style(format!("Could not determine branch: {}", e)).red());
+            std::process::exit(1);
+        }
+    };
+
+    let needs_rebase = commits_missing_from_base(&worktree_path);
+    if let Some((base_branch, count)) = &needs_rebase {
+        eprintln!(
+            "\n{} {} has {} commit(s) not present in {}. Rebase before pushing.",
+            style("WARNING:").yellow().bold(),
+            base_branch,
+            count,
+            branch
+        );
+    }
+
+    let cmd = format!("git push --force -u origin {}", branch);
+    let proceed = Confirm::with_theme(&theme)
+        .with_prompt(format!("Run `{}`?", cmd))
+        .default(needs_rebase.is_none())
+        .interact()
+        .expect("Failed to get confirmation");
+
+    if !proceed {
+        println!("{}", style("Push skipped.").blue());
+        return;
+    }
+
+    match run_git(&worktree_path, &["push", "--force", "-u", "origin", &branch]) {
+        Ok(output) => {
+            println!("{} Pushed to origin/{}", style("✓").green(), branch);
+            if !output.is_empty() {
+                for line in output.lines() {
+                    println!("  {}", style(line).dim());
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{} Push failed: {}", style("x").red(), e);
+        }
+    }
+}
+
 fn handle_sync(cfg: &Config, repo_arg: Option<String>) {
     let is_single = repo_arg.is_some();
     let repos = match repo_arg {
@@ -1907,6 +2211,7 @@ fn main() {
         Commands::List => handle_list(&cfg),
         Commands::Status { ticket_id } => handle_status(&cfg, ticket_id),
         Commands::Mr { ticket_id } => handle_mr(&cfg, ticket_id),
+        Commands::Push => handle_push(&cfg),
         Commands::Sync { repo } => handle_sync(&cfg, repo),
         Commands::Vm => handle_vm(&cfg),
         Commands::Init => unreachable!(),

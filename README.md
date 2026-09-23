@@ -64,12 +64,15 @@ Creates a default config file at `~/.config/durr/config.toml`.
 
 ### `durr new [TICKET_ID]`
 
-Start work on a new ticket. Prompts for the ticket ID if not provided.
+Start work on a new ticket. Prompts for the ticket ID if not provided and asks for a short description.
 
-1. Scans `repos_dir` for git repositories
-2. Presents a multi-select to choose which repos to include
-3. Copies any configured template files into the ticket directory
-4. Creates a branch and worktree for each selected repo
+1. Asks for a short ticket description
+2. Scans `repos_dir` for git repositories
+3. Presents a multi-select to choose which repos to include
+4. Copies any configured template files into the ticket directory
+5. Creates a branch and worktree for each selected repo
+6. Configures each branch to track `origin/<branch>` (same name as the local branch)
+7. Selects a configured Zellij layout, applies it from the ticket directory, and names the tab `TICKET-ID: short description`
 
 ### `durr edit [TICKET_ID]`
 
@@ -109,6 +112,12 @@ Prints the ticket's worktree directory path. Useful for shell composition:
 ```sh
 cd $(durr dir TICKET-123)
 ```
+
+### `durr push`
+
+Run this from inside a ticket's repository worktree. It force-pushes only the current repository's branch to `origin`; other repositories in the ticket are not touched.
+
+Before prompting, `durr` fetches `origin` and warns if `origin/main` or `origin/master` contains commits missing from the current branch. The push confirmation defaults to "no" when a rebase is needed.
 
 ### `durr close [TICKET_ID]`
 
@@ -160,7 +169,16 @@ copy_files = ["/home/user/templates/AGENDA.md"]
 
 # Repository names to ignore (excluded from all commands)
 ignored_repos = ["scratch", "archived-project"]
+
+# Named Zellij layout files available to `durr new`
+[layouts]
+coding = "/home/user/.config/zellij/layouts/coding.kdl"
+review = "/home/user/.config/zellij/layouts/review.kdl"
 ```
+
+### `layouts`
+
+Each entry maps the name shown by `durr new` to a Zellij `.kdl` layout file. When one layout is configured, it is applied automatically. When multiple layouts are configured, `durr new` prompts you to choose one. If the section is empty or omitted, layout setup is skipped.
 
 ### `copy_files`
 
@@ -186,6 +204,7 @@ All fields are optional. Defaults:
 | `branch_prefix` | your OS username, or `user` as fallback |
 | `copy_files` | `[]` |
 | `ignored_repos` | `[]` |
+| `[layouts]` | `{}` |
 
 ## Dependencies
 

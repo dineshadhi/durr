@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -41,6 +42,10 @@ pub struct Config {
     #[serde(default)]
     pub ignored_repos: Vec<String>,
 
+    /// Named Zellij layout files available to `durr new`
+    #[serde(default)]
+    pub layouts: BTreeMap<String, PathBuf>,
+
     /// Remote VM target for rsync in "ssh user@host:/remote/path" format
     /// Example: "ssh dineshadhi@192.168.0.176:/home/dineshadhi/repos/work"
     #[serde(default)]
@@ -80,6 +85,7 @@ impl Default for Config {
             branch_prefix: default_branch_prefix(),
             copy_files: Vec::new(),
             ignored_repos: Vec::new(),
+            layouts: BTreeMap::new(),
             vm: None,
         }
     }
@@ -174,6 +180,10 @@ ignored_repos = []
 # Remote VM target for rsync (format: "ssh user@host:/remote/path")
 # Example: vm = "ssh user@192.168.0.100:/home/user/repos"
 # vm = ""
+
+# Named Zellij layouts available when running `durr new`
+[layouts]
+# coding = "/path/to/coding.kdl"
 "#,
             default.repos_dir.display(),
             default.trees_dir.display(),
